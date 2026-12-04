@@ -12,7 +12,6 @@
 
 $scriptDir = $PSScriptRoot
 $logFile = Join-Path $scriptDir "launch_log.txt"
-$scriptVersion = "2.0.1"
 
 function Log($msg) {
     try {
@@ -22,7 +21,7 @@ function Log($msg) {
     }
 }
 
-Log "=== Script started (gta5-rockstar-steam-launcher / Launch-Core.ps1, Version $scriptVersion) ==="
+Log "=== Script started (gta5-rockstar-steam-launcher / Launch-Core.ps1) ==="
 
 if ([string]::IsNullOrWhiteSpace($GameProcessName)) {
     Log "FATAL: `$GameProcessName was not set by the wrapper script that dot-sourced this file. Nothing to do."
@@ -74,41 +73,9 @@ public class Win32Auto {
     public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")]
     public static extern int GetWindowTextLength(IntPtr hWnd);
-    [DllImport("user32.dll")]
-    public static extern bool SetProcessDPIAware();
-    [DllImport("user32.dll")]
-    public static extern bool IsIconic(IntPtr hWnd);
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 }
-public static class ImageMatcher {
-    // Searches template t inside screen capture s (both as ARGB pixels).
-    // Returns { x, y, mean difference * 100 } of the best position; x = -1 if nothing comes close.
-    public static int[] Find(int[] s, int sw, int sh, int[] t, int tw, int th) {
-        int n = ((tw + 1) / 2) * ((th + 1) / 2);
-        long best = 60L * n;
-        int bx = -1, by = -1;
-        for (int y = 0; y <= sh - th; y++) {
-            for (int x = 0; x <= sw - tw; x++) {
-                long sum = 0;
-                for (int ty = 0; ty < th && sum < best; ty += 2) {
-                    for (int tx = 0; tx < tw; tx += 2) {
-                        int a = s[(y + ty) * sw + x + tx];
-                        int b = t[ty * tw + tx];
-                        sum += Math.Abs(((a >> 16) & 255) - ((b >> 16) & 255))
-                             + Math.Abs(((a >> 8) & 255) - ((b >> 8) & 255))
-                             + Math.Abs((a & 255) - (b & 255));
-                        if (sum >= best) break;
-                    }
-                }
-                if (sum < best) { best = sum; bx = x; by = y; }
-            }
-        }
-        return new int[] { bx, by, (int)(best * 100 / n) };
-    }
-}
 "@
-# Without this, Windows reports virtualized coordinates when display scaling is above 100%
-[Win32Auto]::SetProcessDPIAware() | Out-Null
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -138,18 +105,9 @@ function Try-ClickPlayViaUIA($hwnd) {
     return $false
 }
 
-# Reads all pixels of a bitmap into an int array (much faster than GetPixel)
-function Get-Pixels($bitmap) {
-    $area = New-Object System.Drawing.Rectangle 0, 0, $bitmap.Width, $bitmap.Height
-    $data = $bitmap.LockBits($area, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    $pixels = New-Object int[] ($bitmap.Width * $bitmap.Height)
-    [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $pixels, 0, $pixels.Length)
-    $bitmap.UnlockBits($data)
-    return ,$pixels
-}
-
-# Searches ONLY within the given screen rectangle (never the whole desktop) for the template image.
-function Find-TemplateInRect($templatePath, $rect, $maxDifference = 15) {
+# Searches ONLY within the given screen rectangle (never the whole desktop) for a region
+# matching the template image, using a handful of sample pixels per candidate position for speed.
+function Find-TemplateInRect($templatePath, $rect, $tolerance = 24, $step = 3) {
     if (-not (Test-Path $templatePath)) { Log "Template image not found: $templatePath"; return $null }
     $template = [System.Drawing.Bitmap]::FromFile($templatePath)
     $tw = $template.Width
@@ -157,27 +115,39 @@ function Find-TemplateInRect($templatePath, $rect, $maxDifference = 15) {
 
     $rectW = $rect.Right - $rect.Left
     $rectH = $rect.Bottom - $rect.Top
-    if ($tw -ge $rectW -or $th -ge $rectH) {
-        Log "Template (${tw}x${th}) is not smaller than the window (${rectW}x${rectH})"
-        $template.Dispose(); return $null
-    }
+    if ($tw -ge $rectW -or $th -ge $rectH) { $template.Dispose(); return $null }
 
     $capture = New-Object System.Drawing.Bitmap $rectW, $rectH
     $g = [System.Drawing.Graphics]::FromImage($capture)
     $g.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $capture.Size)
     $g.Dispose()
 
-    $result = [ImageMatcher]::Find((Get-Pixels $capture), $rectW, $rectH, (Get-Pixels $template), $tw, $th)
-    $score = $result[2] / 100
+    # sample a grid of points inside the template rather than every pixel, for speed
+    $samplePoints = New-Object System.Collections.Generic.List[int[]]
+    for ($sy = 0; $sy -lt $th; $sy += [Math]::Max(1, [int]($th / 6))) {
+        for ($sx = 0; $sx -lt $tw; $sx += [Math]::Max(1, [int]($tw / 6))) {
+            $samplePoints.Add(@($sx, $sy))
+        }
+    }
+    $templateSamples = $samplePoints | ForEach-Object { $template.GetPixel($_[0], $_[1]) }
 
     $found = $null
-    if ($result[0] -ge 0 -and $score -le $maxDifference) {
-        $found = New-Object System.Drawing.Point (($rect.Left + $result[0] + [int]($tw / 2)), ($rect.Top + $result[1] + [int]($th / 2)))
-        Log "Image match: difference $score (allowed $maxDifference)"
-    } else {
-        Log "Image match: nothing good enough (best difference $score, allowed $maxDifference)"
-        # for troubleshooting: save the searched launcher window area only
-        $capture.Save((Join-Path $scriptDir "debug_launcher.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+    for ($y = 0; $y -le ($capture.Height - $th) -and -not $found; $y += $step) {
+        for ($x = 0; $x -le ($capture.Width - $tw); $x += $step) {
+            $match = $true
+            for ($i = 0; $i -lt $samplePoints.Count; $i++) {
+                $sx = $x + $samplePoints[$i][0]
+                $sy = $y + $samplePoints[$i][1]
+                $pixel = $capture.GetPixel($sx, $sy)
+                $tpix = $templateSamples[$i]
+                $diff = [Math]::Abs([int]$pixel.R - [int]$tpix.R) + [Math]::Abs([int]$pixel.G - [int]$tpix.G) + [Math]::Abs([int]$pixel.B - [int]$tpix.B)
+                if ($diff -gt $tolerance) { $match = $false; break }
+            }
+            if ($match) {
+                $found = New-Object System.Drawing.Point (($rect.Left + $x + [int]($tw / 2)), ($rect.Top + $y + [int]($th / 2)))
+                break
+            }
+        }
     }
 
     $template.Dispose()
@@ -193,10 +163,10 @@ function Click-At($x, $y) {
     [Win32Auto]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero) # left up
 }
 
-# Finds the visible launcher window. The title alone is not enough (browser tabs etc. can
-# contain it), so the window must also belong to a Rockstar process.
-$script:ignoredWindows = @{}
-function Find-LauncherWindow {
+# Finds a visible top-level window by title substring, independent of which process/thread owns
+# it -- CEF/Chromium apps like Rockstar Launcher don't reliably expose Process.MainWindowHandle,
+# so searching by actual window title is the robust way to locate the live window.
+function Find-WindowByTitle($titleSubstring) {
     $script:foundHwnd = [IntPtr]::Zero
     $callback = [Win32Auto+EnumWindowsProc]{
         param($hWnd, $lParam)
@@ -205,18 +175,9 @@ function Find-LauncherWindow {
             if ($len -gt 0) {
                 $sb = New-Object System.Text.StringBuilder ($len + 1)
                 [Win32Auto]::GetWindowText($hWnd, $sb, $sb.Capacity) | Out-Null
-                if ($sb.ToString() -like "*Rockstar Games Launcher*") {
-                    [uint32]$procId = 0
-                    [Win32Auto]::GetWindowThreadProcessId($hWnd, [ref]$procId) | Out-Null
-                    $proc = Get-Process -Id ([int]$procId) -ErrorAction SilentlyContinue
-                    if ($proc -and ($proc.ProcessName -eq "Launcher" -or $proc.Path -like "C:\Program Files\Rockstar Games\*")) {
-                        $script:foundHwnd = $hWnd
-                        return $false
-                    }
-                    if (-not $script:ignoredWindows.ContainsKey("$hWnd")) {
-                        $script:ignoredWindows["$hWnd"] = $true
-                        Log "Ignoring foreign window of process '$($proc.ProcessName)': $($sb.ToString())"
-                    }
+                if ($sb.ToString() -like "*$titleSubstring*") {
+                    $script:foundHwnd = $hWnd
+                    return $false
                 }
             }
         }
@@ -246,11 +207,11 @@ function Minimize-SteamWindows {
 Log "Launching Rockstar Games Launcher..."
 Start-Process -FilePath $launcherExe
 
-# 2. Wait for its window to appear (by title and process, not Process.MainWindowHandle -- unreliable for CEF apps)
+# 2. Wait for its window to appear (by title, not Process.MainWindowHandle -- unreliable for CEF apps)
 $deadline = (Get-Date).AddSeconds(60)
 $hwnd = [IntPtr]::Zero
 while ((Get-Date) -lt $deadline) {
-    $hwnd = Find-LauncherWindow
+    $hwnd = Find-WindowByTitle "Rockstar Games Launcher"
     if ($hwnd -ne [IntPtr]::Zero) { break }
     Start-Sleep -Milliseconds 500
 }
@@ -261,35 +222,36 @@ if ($hwnd -ne [IntPtr]::Zero) {
 
     # re-find the window fresh right before interacting -- it may have been replaced by a new
     # window as the CEF UI finished loading during the wait above
-    $liveHwnd = Find-LauncherWindow
+    $liveHwnd = Find-WindowByTitle "Rockstar Games Launcher"
     if ($liveHwnd -eq [IntPtr]::Zero) { $liveHwnd = $hwnd }
     Log "Using live HWND: $liveHwnd"
 
+    [Win32Auto]::SetForegroundWindow($liveHwnd)
+    Start-Sleep -Milliseconds 500
+
     $clicked = Try-ClickPlayViaUIA($liveHwnd)
 
-    # Keep searching for the button for up to 60 seconds. No blind fallback click.
-    $searchEnd = (Get-Date).AddSeconds(60)
-    while (-not $clicked -and (Get-Date) -lt $searchEnd) {
-        $current = Find-LauncherWindow
-        if ($current -ne [IntPtr]::Zero) { $liveHwnd = $current }
-        if ([Win32Auto]::IsIconic($liveHwnd)) { [Win32Auto]::ShowWindow($liveHwnd, 9) | Out-Null } # SW_RESTORE
-        [Win32Auto]::SetForegroundWindow($liveHwnd) | Out-Null
-        Start-Sleep -Milliseconds 500
-
+    if (-not $clicked) {
         $rect = New-Object RECT
         $gotRect = [Win32Auto]::GetWindowRect($liveHwnd, [ref]$rect)
         Log "GetWindowRect returned $gotRect -- L=$($rect.Left) T=$($rect.Top) R=$($rect.Right) B=$($rect.Bottom)"
-        if ($gotRect) {
-            $point = Find-TemplateInRect $templatePath $rect
-            if ($point) {
-                Log "Play button image matched at ($($point.X), $($point.Y)), clicking"
-                Click-At $point.X $point.Y
-                $clicked = $true
-            }
+        $point = Find-TemplateInRect $templatePath $rect
+
+        if ($point) {
+            Log "Play button image matched at ($($point.X), $($point.Y)), clicking"
+            Click-At $point.X $point.Y
+            $clicked = $true
+        } elseif ($gotRect -and ($rect.Right - $rect.Left) -gt 0) {
+            Log "Image match failed, falling back to proportional click"
+            $width = $rect.Right - $rect.Left
+            $height = $rect.Bottom - $rect.Top
+            $clickX = $rect.Left + [int]($width * 0.26)
+            $clickY = $rect.Top + [int]($height * 0.63)
+            Click-At $clickX $clickY
+        } else {
+            Log "GetWindowRect invalid too -- skipping click entirely, nothing safe to click"
         }
-        if (-not $clicked) { Start-Sleep -Seconds 2 }
     }
-    if (-not $clicked) { Log "PLAY button not found -- not clicking anything. Click PLAY manually." }
 } else {
     Log "Launcher window never appeared within 60s"
 }
@@ -326,16 +288,12 @@ if ($gameProc) {
     Log "$GameProcessName exited"
 }
 
-# 5. Clean up leftover Epic/Rockstar helper processes -- only if the game actually ran
-if ($gameProc) {
-    Start-Sleep -Seconds 30   # give cloud saves time to sync
-    taskkill /F /IM EpicWebHelper.exe /T 2>$null
-    taskkill /F /IM EOSOverlayRenderer-Win64-Shipping.exe 2>$null
-    taskkill /F /IM EOSOverlayRenderer-Win32-Shipping.exe 2>$null
-    Get-Process -Name "Launcher" -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $launcherExe } |
-        Stop-Process -Force -ErrorAction SilentlyContinue
-}
+# 5. Clean up leftover Epic/Rockstar helper processes
+Start-Sleep -Seconds 2
+taskkill /F /IM EpicWebHelper.exe /T 2>$null
+taskkill /F /IM EOSOverlayRenderer-Win64-Shipping.exe 2>$null
+taskkill /F /IM EOSOverlayRenderer-Win32-Shipping.exe 2>$null
+taskkill /F /IM Launcher.exe 2>$null
 Log "=== Script finished normally ==="
 
 } catch {

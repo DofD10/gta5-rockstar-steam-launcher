@@ -71,11 +71,11 @@ it's best to replace the one for your game with your own:
 2. Once it's fully loaded and showing the PLAY button, press `Win+Shift+S` on your
    keyboard (Windows' built-in snipping tool — a small toolbar appears at the top of
    your screen).
-3. Click and drag a tight box around just the word **PLAY**, staying inside the
-   button (no button border, logo or background artwork).
+3. Click and drag a tight box around just the **PLAY** button (a little bit of
+   background around it is fine, but avoid capturing anything else like the
+   promotional tiles next to it).
 4. This copies the snip to your clipboard. Open **Paint** (search for it in the
-   Start menu), first shrink the empty canvas to 1×1 pixel (**Resize**) so it grows
-   to exactly the size of your snip, press `Ctrl+V`, then **File → Save As** → save it,
+   Start menu), press `Ctrl+V` to paste it in, then **File → Save As** → save it,
    using the exact filename from the table above, directly into the folder from
    step 1, replacing the existing file (choose "Yes" to overwrite when asked).
 
@@ -195,8 +195,7 @@ thing:
    Launcher versions).
 4. Falls back to an image search for the "PLAY" button's actual pixels — restricted
    **only** to the live Launcher window's own screen rectangle, never the whole
-   desktop — retrying for up to about 60 seconds, and clicks only where it's actually
-   found. If it isn't found, nothing is clicked.
+   desktop — and clicks wherever it's actually found.
 5. Waits for the real game process (`GTA5_Enhanced` / `RDR2` / whichever the wrapper
    script configured) to appear, brings it to the foreground, and minimizes Steam's
    Big Picture window if it's open (Big Picture won't auto-hide for a game it isn't
@@ -249,8 +248,6 @@ called once running. Follow the process-finding steps in
 to find the correct name and update it.
 
 **The Play button never gets clicked / lands in the wrong place**
-Check `debug_launcher.png` (written to the same folder when the image search fails)
-to see what was searched, and `launch_log.txt` for the best difference score.
 Re-capture the button image (Setup step 2) — this is the single most common
 per-machine adjustment needed, especially after a Rockstar Launcher UI update or on
 a different display scaling setting than the original screenshot was taken on.
